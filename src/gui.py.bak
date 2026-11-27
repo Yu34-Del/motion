@@ -1,0 +1,979 @@
+"""图形界面模块（tkinter）。
+
+设计原则：
+1) 界面只负责「选参数 + 显示结果」，识别逻辑全部复用 src.pipeline.TrafficPipeline，
+   命令行入口 main.py 的用法与行为完全不受影响；
+2) 仅使用标准库 tkinter 与项目已有依赖（pillow / opencv / numpy），不引入 PyQt 等额外依赖；
+3) 识别在后台线程中运行，界面线程只通过队列取数据，保证窗口不卡死；
+4) 摄像头不可用、视频打不开、参数非法等情况都在界面内提示，不让程序崩溃。
+
+启动方式：
+    python -m src.gui              # 图形界面
+    python src/gui.py              # 等价的脚本方式
+    python -m src.gui --self-test 6  # 自检：建窗后 6 秒自动退出（用于无人值守验证）
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import queue
+import sys
+import threading
+import time
+import traceback
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+# 项目根目录：src 的上一级
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+# pythonw.exe 启动时 sys.stdout / sys.stderr 可能为 None，重定向到日志文件，
+# 否则 print() 与 logging.StreamHandler 会抛异常。
+LOG_DIR = PROJECT_ROOT / "logs"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+_console_log: Optional[Any] = None
+if sys.stdout is None or sys.stderr is None:
+    _console_log = open(LOG_DIR / "gui_console.log", "a", encoding="utf-8", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = _console_log
+    if sys.stderr is None:
+        sys.stderr = _console_log
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+import numpy as np
+from PIL import Image, ImageTk
+
+from src.config import CLASS_NAME_CN, AppConfig, load_config
+
+LOGGER = logging.getLogger("traffic.gui")
+
+# 支持的视频文件后缀（与 pipeline.VIDEO_SUFFIXES 保持一致）
+VIDEO_SUFFIXES = {".mp4", ".avi", ".mov", ".mkv", ".flv", ".wmv", ".m4v", ".mpg", ".mpeg", ".ts"}
+
+VIDEO_FILETYPES = [
+    ("视频文件", "*.mp4 *.avi *.mov *.mkv *.flv *.wmv *.m4v *.mpg *.mpeg *.ts"),
+    ("所有文件", "*.*"),
+]
+
+# ---- 配色与字体（浅色卡片式风格） ----
+FONT_UI = "Microsoft YaHei UI"
+BG = "#eef1f6"
+CARD_BG = "#ffffff"
+BORDER = "#d8dee9"
+TEXT_DARK = "#1f2430"
+TEXT_MUTED = "#6b7484"
+ACCENT = "#2f6fed"
+OK_GREEN = "#1a8f4c"
+WARN_RED = "#c0392b"
+
+DEVICE_CHOICES: List[Tuple[str, str]] = [
+    ("自动选择", ""),
+    ("CPU", "cpu"),
+    ("GPU0", "0"),
+]
+
+# 告警类型 -> 中文说明（未知类型原样显示）
+ALERT_LABEL = {
+    "person_over_threshold": "行人超阈值",
+    "vehicle_over_threshold": "车辆超阈值",
+    "total_over_threshold": "总数超阈值",
+}
+
+
+def setup_logging() -> None:
+    """日志同时写入 logs/gui.log，便于界面异常后排查。"""
+    # 只挂在 traffic 根日志器上，子日志器通过 propagate 复用同一 handler
+    root = logging.getLogger("traffic")
+    root.setLevel(logging.INFO)
+    LOGGER.setLevel(logging.INFO)
+    if root.handlers:
+        return
+    handler = logging.FileHandler(LOG_DIR / "gui.log", encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)-7s | %(message)s"))
+    root.addHandler(handler)
+
+
+def format_seconds(seconds: float) -> str:
+    """把秒数格式化为 mm:ss。"""
+    total = int(max(seconds, 0))
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def read_total_frames(path: str) -> int:
+    """读取视频总帧数（失败时返回 0，仅用于进度显示）。"""
+    try:
+        import cv2
+
+        capture = cv2.VideoCapture(path)
+        if not capture.isOpened():
+            return 0
+        total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        capture.release()
+        return max(total, 0)
+    except Exception:
+        LOGGER.warning("读取视频帧数失败: %s", path, exc_info=True)
+        return 0
+
+
+# ---------------------------------------------------------------------- #
+# 画面显示面板
+# ---------------------------------------------------------------------- #
+class VideoPanel(tk.Frame):
+    """带标题的画面显示区：占位提示 + 自适应缩放的图像显示。"""
+
+    def __init__(self, master: tk.Misc, title: str, placeholder: str, **kwargs: Any) -> None:
+        super().__init__(master, bg=CARD_BG, bd=0,
+                         highlightthickness=1, highlightbackground=BORDER, **kwargs)
+        self._placeholder = placeholder
+        self._frame = None  # type: Optional[np.ndarray]
+        self._photo: Optional[ImageTk.PhotoImage] = None
+
+        header = tk.Label(self, text=title, anchor="w", bg=CARD_BG, fg=TEXT_DARK,
+                          font=(FONT_UI, 10, "bold"), padx=12, pady=7)
+        header.pack(fill="x")
+
+        self._image_label = tk.Label(self, text=placeholder, bg="#12161f", fg="#7d8799",
+                                     font=(FONT_UI, 10), bd=0, anchor="center")
+        self._image_label.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self._image_label.bind("<Configure>", self._on_configure)
+
+    # -- 对外接口 ---------------------------------------------------- #
+    def set_frame(self, frame: np.ndarray) -> None:
+        self._frame = frame
+        self._render()
+
+    def reset(self) -> None:
+        self._frame = None
+        self._photo = None
+        self._image_label.configure(image="", text=self._placeholder)
+
+    # -- 内部 -------------------------------------------------------- #
+    def _on_configure(self, _event: Any = None) -> None:
+        if self._frame is not None:
+            self._render()
+
+    def _render(self) -> None:
+        frame = self._frame
+        if frame is None:
+            return
+        width = max(self._image_label.winfo_width(), 160)
+        height = max(self._image_label.winfo_height(), 120)
+        try:
+            rgb = np.ascontiguousarray(frame[:, :, ::-1])  # BGR -> RGB
+            image = Image.fromarray(rgb)
+            image.thumbnail((width, height), Image.BILINEAR)
+            self._photo = ImageTk.PhotoImage(image)
+            self._image_label.configure(image=self._photo, text="")
+        except Exception:
+            LOGGER.warning("画面渲染失败", exc_info=True)
+
+
+# ---------------------------------------------------------------------- #
+# 主窗口
+# ---------------------------------------------------------------------- #
+class MainWindow(tk.Tk):
+    """人流 / 车流监控统计主窗口。"""
+
+    def __init__(self, self_test_seconds: float = 0.0, silent: bool = False,
+                 auto_source: str = "", auto_frames: int = 0, auto_camera: bool = False) -> None:
+        super().__init__()
+        self.title("TrafficMonitor - YOLOv8 人流车流统计")
+        self.geometry("1240x840")
+        self.minsize(1080, 720)
+        self.configure(bg=BG)
+
+        self._silent = silent                 # 自检模式：不弹消息框
+        self._auto_source = auto_source       # 自检模式：自动装载输入源
+        self._auto_frames = auto_frames       # 自检模式：跑到指定帧数自动停止
+        self._auto_camera = auto_camera       # 自检模式：自动使用摄像头 0（验证失败提示）
+        self._pending_self_test = self_test_seconds
+        self._exit_code = 0
+
+        # ---- 运行期状态 ----
+        self._config_path = PROJECT_ROOT / "config.yaml"
+        self._source_mode = "none"            # none / video / camera
+        self._source_value: Optional[str] = None
+        self._output_dir = str(PROJECT_ROOT / "output")
+        self._run_dir: Optional[str] = None
+        self._total_frames = 0
+
+        self._worker: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+        self._pause_event = threading.Event()  # set 表示暂停
+        self._ui_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
+        self._event_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        self._latest_lock = threading.Lock()
+        self._latest_payload: Optional[Dict[str, Any]] = None
+        self._task_started_at = 0.0
+
+        # ---- 基础配置（界面默认值取 config.yaml） ----
+        self._base_cfg = self._load_base_config()
+        self._init_vars()
+        self._build_styles()
+        self._build_layout()
+        self._apply_base_config_to_ui()
+
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(60, self._tick)
+
+        if self._pending_self_test > 0:
+            self.after(int(self._pending_self_test * 1000), self._finish_self_test)
+            self.after(300, self._self_test_bootstrap)
+
+    # ------------------------------------------------------------------ #
+    # 初始化辅助
+    # ------------------------------------------------------------------ #
+    def _load_base_config(self) -> AppConfig:
+        try:
+            return load_config(str(self._config_path))
+        except Exception:
+            LOGGER.warning("读取 config.yaml 失败，改用默认配置", exc_info=True)
+            try:
+                return load_config()
+            except Exception:
+                LOGGER.error("默认配置同样不可用", exc_info=True)
+                return AppConfig()
+
+    def _init_vars(self) -> None:
+        self.var_device = tk.StringVar(value=DEVICE_CHOICES[0][0])
+        self.var_conf = tk.StringVar(value="0.35")
+        self.var_imgsz = tk.StringVar(value="640")
+        self.var_person = tk.StringVar(value="10")
+        self.var_vehicle = tk.StringVar(value="15")
+        self.var_total = tk.StringVar(value="20")
+        self.var_save_video = tk.BooleanVar(value=False)
+        self.var_save_shots = tk.BooleanVar(value=True)
+        self.var_source = tk.StringVar(value="尚未选择文件")
+        self.var_output = tk.StringVar(value=self._output_dir)
+        self.var_status = tk.StringVar(value="就绪。识别结果会自动保存到结果目录下的 run_时间戳 子目录。")
+        self.var_person_now = tk.StringVar(value="0")
+        self.var_vehicle_now = tk.StringVar(value="0")
+        self.var_total_count = tk.StringVar(value="0")
+        self.var_fps = tk.StringVar(value="—")
+        self.var_elapsed = tk.StringVar(value="00:00")
+        self.var_progress = tk.StringVar(value="进度 —")
+        self.var_run_state = tk.StringVar(value="等待开始")
+
+    def _build_styles(self) -> None:
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("TButton", font=(FONT_UI, 9), padding=(8, 6))
+        style.configure("Accent.TButton", font=(FONT_UI, 9, "bold"), padding=(10, 8),
+                        background=ACCENT, foreground="#ffffff")
+        style.map("Accent.TButton", background=[("active", "#255bc4"), ("disabled", "#9bb4e8")])
+        style.configure("Card.TLabelframe", background=CARD_BG, bordercolor=BORDER)
+        style.configure("TCombobox", padding=3)
+        style.configure("Treeview", font=(FONT_UI, 9), rowheight=24, fieldbackground=CARD_BG)
+        style.configure("Treeview.Heading", font=(FONT_UI, 9, "bold"))
+        style.configure("Status.TLabel", font=(FONT_UI, 9), background=CARD_BG, foreground=TEXT_DARK)
+        style.configure("Muted.TLabel", font=(FONT_UI, 8), background=BG, foreground=TEXT_MUTED)
+        style.configure("Hint.TLabel", font=(FONT_UI, 8), background=CARD_BG, foreground=OK_GREEN)
+        style.configure("TProgressbar", thickness=8)
+
+    # ------------------------------------------------------------------ #
+    # 界面搭建
+    # ------------------------------------------------------------------ #
+    def _build_layout(self) -> None:
+        self.columnconfigure(0, weight=0, minsize=330)
+        self.columnconfigure(1, weight=1)
+        self.rowconfigure(1, weight=1)
+
+        self._build_header()
+        left = self._build_left_panel()
+        left.grid(row=1, column=0, sticky="nsw", padx=(12, 6), pady=(0, 8))
+        right = self._build_work_area()
+        right.grid(row=1, column=1, sticky="nsew", padx=(6, 12), pady=(0, 8))
+
+        footer = ttk.Label(self, textvariable=self.var_status, style="Muted.TLabel", anchor="w")
+        footer.grid(row=2, column=0, columnspan=2, sticky="we", padx=14, pady=(0, 8))
+
+    def _build_header(self) -> None:
+        header = tk.Frame(self, bg=BG)
+        header.grid(row=0, column=0, columnspan=2, sticky="we", padx=14, pady=(12, 8))
+        left_box = tk.Frame(header, bg=BG)
+        left_box.pack(side="left")
+        tk.Label(left_box, text="人流 / 车流智能监控统计", bg=BG, fg=TEXT_DARK,
+                 font=(FONT_UI, 15, "bold")).pack(anchor="w")
+        tk.Label(left_box, text="导入视频 / 摄像头 / 视频文件夹，按 ROI 去重统计行人车辆并导出结果",
+                 bg=BG, fg=TEXT_MUTED, font=(FONT_UI, 9)).pack(anchor="w", pady=(2, 0))
+        tk.Label(header, text="YOLOv8 TrafficMonitor / 视频智能分析", bg=BG, fg=TEXT_MUTED,
+                 font=(FONT_UI, 9)).pack(side="right", anchor="e")
+
+    def _build_left_panel(self) -> tk.Frame:
+        panel = tk.Frame(self, bg=CARD_BG, bd=0, highlightthickness=1, highlightbackground=BORDER,
+                         width=320)
+        panel.pack_propagate(False)
+
+        # ---------- 步骤 01：选择输入 ----------
+        step1 = self._step_frame(panel, "01", "选择输入")
+        buttons = tk.Frame(step1, bg=CARD_BG)
+        buttons.pack(fill="x", padx=12, pady=(6, 0))
+        for index, (text, command) in enumerate((
+            ("导入视频", self._choose_video),
+            ("摄像头", self._choose_camera),
+            ("视频文件夹", self._choose_folder),
+        )):
+            button = ttk.Button(buttons, text=text, command=command)
+            button.grid(row=index // 2, column=index % 2, sticky="we", padx=(0, 6), pady=3)
+        buttons.columnconfigure(0, weight=1)
+        buttons.columnconfigure(1, weight=1)
+        self.lbl_source = tk.Label(step1, textvariable=self.var_source, bg=CARD_BG, fg=TEXT_MUTED,
+                                   font=(FONT_UI, 8), justify="left", anchor="w", wraplength=280)
+        self.lbl_source.pack(fill="x", padx=12, pady=(4, 10))
+
+        # ---------- 步骤 02：识别设置 ----------
+        step2 = self._step_frame(panel, "02", "识别设置")
+        grid = tk.Frame(step2, bg=CARD_BG)
+        grid.pack(fill="x", padx=12, pady=(6, 10))
+        grid.columnconfigure(1, weight=1)
+
+        self._add_field(grid, 0, "运行设备")
+        self.cmb_device = ttk.Combobox(grid, textvariable=self.var_device, state="readonly",
+                                       values=[name for name, _ in DEVICE_CHOICES], width=12)
+        self.cmb_device.grid(row=0, column=1, sticky="we", pady=3)
+
+        self._add_field(grid, 1, "最低置信度")
+        ttk.Entry(grid, textvariable=self.var_conf, width=12).grid(row=1, column=1, sticky="we", pady=3)
+
+        self._add_field(grid, 2, "推理分辨率 imgsz")
+        ttk.Entry(grid, textvariable=self.var_imgsz, width=12).grid(row=2, column=1, sticky="we", pady=3)
+
+        self._add_field(grid, 3, "行人阈值")
+        ttk.Entry(grid, textvariable=self.var_person, width=12).grid(row=3, column=1, sticky="we", pady=3)
+
+        self._add_field(grid, 4, "车辆阈值")
+        ttk.Entry(grid, textvariable=self.var_vehicle, width=12).grid(row=4, column=1, sticky="we", pady=3)
+
+        self._add_field(grid, 5, "总数阈值")
+        ttk.Entry(grid, textvariable=self.var_total, width=12).grid(row=5, column=1, sticky="we", pady=3)
+
+        tk.Label(step2, text="阈值为 0 表示该维度不告警；置信度取值 0~1。",
+                 bg=CARD_BG, fg=TEXT_MUTED, font=(FONT_UI, 8), anchor="w").pack(fill="x", padx=12)
+
+        # ---------- 步骤 03：输出设置 ----------
+        step3 = self._step_frame(panel, "03", "输出设置")
+        tk.Button(step3, text="选择保存目录", command=self._choose_output_dir,
+                  bg="#f2f5fb", fg=TEXT_DARK, activebackground="#e5ebf7", bd=0,
+                  font=(FONT_UI, 9), padx=10, pady=6, cursor="hand2").pack(fill="x", padx=12, pady=(6, 2))
+        tk.Label(step3, textvariable=self.var_output, bg=CARD_BG, fg=OK_GREEN, font=(FONT_UI, 8),
+                 justify="left", anchor="w", wraplength=280).pack(fill="x", padx=12)
+        ttk.Checkbutton(step3, text="保存标注视频", variable=self.var_save_video).pack(
+            anchor="w", padx=12, pady=(6, 0))
+        ttk.Checkbutton(step3, text="保存关键帧截图", variable=self.var_save_shots).pack(
+            anchor="w", padx=12, pady=(2, 10))
+
+        # ---------- 操作按钮 ----------
+        actions = tk.Frame(panel, bg=CARD_BG)
+        actions.pack(side="bottom", fill="x", padx=12, pady=(4, 12))
+        actions.columnconfigure(0, weight=1)
+        actions.columnconfigure(1, weight=1)
+        self.btn_start = ttk.Button(actions, text="开始识别", style="Accent.TButton",
+                                    command=self._on_start)
+        self.btn_start.grid(row=0, column=0, columnspan=2, sticky="we", pady=(0, 6))
+        self.btn_pause = ttk.Button(actions, text="暂停", command=self._on_pause, state="disabled")
+        self.btn_pause.grid(row=1, column=0, sticky="we", padx=(0, 4))
+        self.btn_stop = ttk.Button(actions, text="停止", command=self._on_stop, state="disabled")
+        self.btn_stop.grid(row=1, column=1, sticky="we", padx=(4, 0))
+        self.btn_open = ttk.Button(actions, text="打开结果目录", command=self._open_output_dir)
+        self.btn_open.grid(row=2, column=0, columnspan=2, sticky="we", pady=(6, 0))
+        return panel
+
+    def _step_frame(self, parent: tk.Misc, number: str, title: str) -> tk.Frame:
+        wrapper = tk.Frame(parent, bg=CARD_BG)
+        wrapper.pack(fill="x", pady=(12, 0))
+        title_bar = tk.Frame(wrapper, bg=CARD_BG)
+        title_bar.pack(fill="x", padx=12)
+        tk.Label(title_bar, text=number, bg=ACCENT, fg="#ffffff", font=(FONT_UI, 8, "bold"),
+                 padx=5, pady=1).pack(side="left")
+        tk.Label(title_bar, text=title, bg=CARD_BG, fg=TEXT_DARK, font=(FONT_UI, 10, "bold"),
+                 padx=6).pack(side="left")
+        body = tk.Frame(wrapper, bg=CARD_BG)
+        body.pack(fill="x")
+        return body
+
+    def _add_field(self, parent: tk.Misc, row: int, text: str) -> None:
+        tk.Label(parent, text=text, bg=CARD_BG, fg=TEXT_DARK, font=(FONT_UI, 9),
+                 anchor="w").grid(row=row, column=0, sticky="w", pady=3, padx=(0, 8))
+
+    def _build_work_area(self) -> tk.Frame:
+        area = tk.Frame(self, bg=BG)
+
+        videos = tk.Frame(area, bg=BG)
+        videos.pack(fill="both", expand=True)
+        videos.columnconfigure(0, weight=1, uniform="video")
+        videos.columnconfigure(1, weight=1, uniform="video")
+        videos.rowconfigure(0, weight=1)
+
+        self.panel_source = VideoPanel(videos, "原始画面", "导入视频或打开摄像头后显示原始画面")
+        self.panel_source.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        self.panel_result = VideoPanel(videos, "识别结果", "识别结果将在这里显示（含检测框、ROI、统计）")
+        self.panel_result.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+
+        self._build_status_bar(area)
+        self._build_table(area)
+        return area
+
+    def _build_status_bar(self, parent: tk.Misc) -> None:
+        bar = tk.Frame(parent, bg=CARD_BG, bd=0, highlightthickness=1, highlightbackground=BORDER)
+        bar.pack(fill="x", pady=(8, 0))
+        inner = tk.Frame(bar, bg=CARD_BG)
+        inner.pack(fill="x", padx=12, pady=8)
+
+        for text, variable in (
+            ("当前人数", self.var_person_now),
+            ("当前车辆数", self.var_vehicle_now),
+            ("累计目标", self.var_total_count),
+            ("处理帧率", self.var_fps),
+            ("耗时", self.var_elapsed),
+        ):
+            block = tk.Frame(inner, bg="#f6f8fc", padx=10, pady=4)
+            block.pack(side="left", padx=(0, 8))
+            tk.Label(block, text=text, bg="#f6f8fc", fg=TEXT_MUTED,
+                     font=(FONT_UI, 8)).pack(anchor="w")
+            tk.Label(block, textvariable=variable, bg="#f6f8fc", fg=TEXT_DARK,
+                     font=(FONT_UI, 11, "bold")).pack(anchor="w")
+
+        tk.Label(inner, textvariable=self.var_run_state, bg=CARD_BG, fg=ACCENT,
+                 font=(FONT_UI, 9, "bold")).pack(side="right", padx=(8, 0))
+        self.progress = ttk.Progressbar(inner, orient="horizontal", mode="determinate", maximum=100)
+        self.progress.pack(side="right", fill="x", expand=True, padx=(12, 8))
+        tk.Label(inner, textvariable=self.var_progress, bg=CARD_BG, fg=TEXT_MUTED,
+                 font=(FONT_UI, 8)).pack(side="right")
+
+    def _build_table(self, parent: tk.Misc) -> None:
+        wrap = tk.Frame(parent, bg=CARD_BG, bd=0, highlightthickness=1, highlightbackground=BORDER)
+        wrap.pack(fill="both", expand=True, pady=(8, 0))
+        tk.Label(wrap, text="检测记录（双击某一行可打开对应截图）", bg=CARD_BG, fg=TEXT_DARK,
+                 font=(FONT_UI, 9, "bold"), anchor="w", padx=12, pady=6).pack(fill="x")
+
+        table_box = tk.Frame(wrap, bg=CARD_BG)
+        table_box.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+        columns = ("time", "event", "cls", "count", "shot")
+        self.table = ttk.Treeview(table_box, columns=columns, show="headings", height=7)
+        headers = (("time", "时间", 90), ("event", "事件类型", 90), ("cls", "类别", 130),
+                   ("count", "数量", 70), ("shot", "截图路径", 420))
+        for key, text, width in headers:
+            self.table.heading(key, text=text)
+            self.table.column(key, width=width, anchor="w" if key in ("cls", "shot") else "center")
+        scroll = ttk.Scrollbar(table_box, orient="vertical", command=self.table.yview)
+        self.table.configure(yscrollcommand=scroll.set)
+        self.table.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self.table.bind("<Double-1>", self._on_table_double_click)
+        self.table.tag_configure("alert", foreground=WARN_RED)
+
+    def _apply_base_config_to_ui(self) -> None:
+        cfg = self._base_cfg
+        self.var_conf.set(f"{cfg.model.conf:g}")
+        self.var_imgsz.set(str(cfg.model.imgsz))
+        self.var_person.set(str(cfg.alert.person_threshold))
+        self.var_vehicle.set(str(cfg.alert.vehicle_threshold))
+        self.var_total.set(str(cfg.alert.total_threshold))
+        self.var_save_video.set(bool(cfg.output.save_video))
+        self.var_save_shots.set(bool(cfg.output.save_screenshots))
+        device = (cfg.model.device or "").strip().lower()
+        for name, value in DEVICE_CHOICES:
+            if value == device:
+                self.var_device.set(name)
+                break
+        else:
+            self.var_device.set("自动选择")
+        # 输出目录：把 config.yaml 的相对路径解析成绝对路径再显示
+        from src.config import resolve_path
+
+        try:
+            self._output_dir = str(resolve_path(cfg.output.dir))
+        except Exception:
+            self._output_dir = str(PROJECT_ROOT / "output")
+        self.var_output.set(self._output_dir)
+
+    # ------------------------------------------------------------------ #
+    # 输入源选择（三者互斥）
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _drain_queue(target: "queue.Queue[Any]") -> None:
+        """清空队列（新任务开始前丢弃上一次的残留消息）。"""
+        while True:
+            try:
+                target.get_nowait()
+            except queue.Empty:
+                return
+
+    def _set_source(self, mode: str, value: Optional[str], hint: Optional[str] = None) -> None:
+        self._source_mode = mode
+        self._source_value = value
+        if mode == "none" or not value:
+            self.var_source.set("尚未选择文件")
+            self.lbl_source.configure(fg=TEXT_MUTED)
+            self._total_frames = 0
+            return
+        if mode == "camera":
+            self.var_source.set(f"摄像头：{value}（本机 USB / 内置摄像头）")
+            self.lbl_source.configure(fg=OK_GREEN)
+            self._total_frames = 0
+            return
+        self.var_source.set(hint or value)
+        self.lbl_source.configure(fg=OK_GREEN)
+        self._total_frames = read_total_frames(value) if mode == "video" else 0
+
+    def _choose_video(self) -> None:
+        path = filedialog.askopenfilename(
+            title="选择视频文件",
+            initialdir=str(PROJECT_ROOT / "samples") if (PROJECT_ROOT / "samples").exists() else str(PROJECT_ROOT),
+            filetypes=VIDEO_FILETYPES,
+        )
+        if not path:
+            return
+        self._set_source("video", path)
+        self.var_status.set(f"已选择视频：{path}")
+
+    def _choose_camera(self) -> None:
+        self._set_source("camera", "0")
+        self.var_status.set("已选择摄像头 0。若本机无摄像头或设备被占用，开始后会在界面内提示。")
+
+    def _choose_folder(self) -> None:
+        folder = filedialog.askdirectory(title="选择包含视频的文件夹",
+                                         initialdir=str(PROJECT_ROOT))
+        if not folder:
+            return
+        candidates = sorted(
+            (item for item in Path(folder).iterdir()
+             if item.is_file() and item.suffix.lower() in VIDEO_SUFFIXES),
+            key=lambda item: item.name.lower(),
+        )
+        if not candidates:
+            messagebox.showwarning("没有可用视频", f"该文件夹内未找到支持的视频文件：\n{folder}")
+            self.var_status.set("所选文件夹内没有支持的视频文件。")
+            return
+        chosen = candidates[0]
+        hint = f"视频文件夹：{folder}\n当前使用：{chosen.name}"
+        if len(candidates) > 1:
+            hint += f"（共 {len(candidates)} 个视频，按名称取第一个）"
+        self._set_source("video", str(chosen), hint=hint)
+        self.var_status.set(f"已从文件夹选择视频：{chosen.name}")
+
+    def _choose_output_dir(self) -> None:
+        folder = filedialog.askdirectory(title="选择结果保存目录", initialdir=self._output_dir)
+        if not folder:
+            return
+        self._output_dir = folder
+        self.var_output.set(folder)
+        self.var_status.set(f"结果保存目录：{folder}")
+
+    # ------------------------------------------------------------------ #
+    # 参数组装
+    # ------------------------------------------------------------------ #
+    def _collect_config(self) -> AppConfig:
+        """把界面参数组装成 AppConfig，交由现有 pipeline 执行。"""
+        if self._source_mode == "none" or not self._source_value:
+            raise ValueError("请先在步骤 01 中选择输入源：导入视频、摄像头或视频文件夹。")
+
+        try:
+            conf = float(self.var_conf.get().strip())
+        except ValueError as exc:
+            raise ValueError("最低置信度必须是数字，例如 0.35。") from exc
+        if not 0.0 < conf <= 1.0:
+            raise ValueError("最低置信度需在 0~1 之间（不含 0）。")
+
+        try:
+            imgsz = int(float(self.var_imgsz.get().strip()))
+        except ValueError as exc:
+            raise ValueError("推理分辨率 imgsz 必须是整数，例如 640。") from exc
+        if imgsz <= 0:
+            raise ValueError("推理分辨率 imgsz 必须大于 0。")
+
+        thresholds: List[int] = []
+        for name, variable in (("行人阈值", self.var_person), ("车辆阈值", self.var_vehicle),
+                               ("总数阈值", self.var_total)):
+            try:
+                value = int(float(variable.get().strip()))
+            except ValueError as exc:
+                raise ValueError(f"{name}必须是整数，0 表示该维度不告警。") from exc
+            if value < 0:
+                raise ValueError(f"{name}不能为负数。")
+            thresholds.append(value)
+
+        if not Path(self._output_dir).is_absolute():
+            raise ValueError("结果保存目录必须是绝对路径。")
+
+        cfg = self._base_cfg
+        cfg.source = str(self._source_value)
+        cfg.max_frames = 0
+        cfg.model.conf = conf
+        cfg.model.imgsz = imgsz
+        cfg.model.device = dict(DEVICE_CHOICES).get(self.var_device.get(), "")
+        cfg.alert.enabled = True
+        cfg.alert.person_threshold = thresholds[0]
+        cfg.alert.vehicle_threshold = thresholds[1]
+        cfg.alert.total_threshold = thresholds[2]
+
+        cfg.output.dir = self._output_dir
+        cfg.output.show = False                       # 画面由 tkinter 显示，不弹 OpenCV 窗口
+        cfg.output.save_video = bool(self.var_save_video.get())
+        cfg.output.save_screenshots = bool(self.var_save_shots.get())
+        cfg.output.screenshot_interval = 1            # 每个事件帧都留证，便于表格回溯
+
+        # 复制一份 ROI 配置，避免多次运行共享同一对象被就地修改
+        cfg.roi = replace(cfg.roi, regions=[replace(region) for region in cfg.roi.regions])
+        cfg.alert = replace(cfg.alert)
+        cfg.model = replace(cfg.model)
+        cfg.output = replace(cfg.output)
+        return cfg
+
+    # ------------------------------------------------------------------ #
+    # 运行控制
+    # ------------------------------------------------------------------ #
+    def _on_start(self) -> None:
+        if self._worker is not None and self._worker.is_alive():
+            return
+        try:
+            cfg = self._collect_config()
+        except ValueError as exc:
+            messagebox.showwarning("参数需要调整", str(exc))
+            self.var_status.set(str(exc))
+            return
+
+        self._stop_event.clear()
+        self._pause_event.clear()
+        with self._latest_lock:
+            self._latest_payload = None
+        self._drain_queue(self._event_queue)
+        for item in self.table.get_children():
+            self.table.delete(item)
+        self.panel_source.reset()
+        self.panel_result.reset()
+        self.progress["value"] = 0
+        self.var_progress.set("进度 —")
+        self.var_person_now.set("0")
+        self.var_vehicle_now.set("0")
+        self.var_total_count.set("0")
+        self.var_fps.set("—")
+        self.var_elapsed.set("00:00")
+        self.var_run_state.set("正在启动…")
+        self.var_status.set("正在加载模型并打开输入源，请稍候…")
+        self._task_started_at = time.perf_counter()
+        self._run_dir = None
+
+        self.btn_start.configure(state="disabled")
+        self.btn_pause.configure(state="normal", text="暂停")
+        self.btn_stop.configure(state="normal")
+
+        self._worker = threading.Thread(target=self._run_worker, args=(cfg,), daemon=True)
+        self._worker.start()
+
+    def _run_worker(self, cfg: AppConfig) -> None:
+        """后台线程：复用现有 pipeline 跑完整流程。"""
+        try:
+            from src.pipeline import TrafficPipeline
+
+            pipeline = TrafficPipeline(cfg)
+            summary = pipeline.run(
+                on_frame=self._on_pipeline_frame,
+                should_pause=self._pause_event.is_set,
+                should_stop=self._stop_event.is_set,
+            )
+            self._ui_queue.put(("done", summary))
+        except Exception as exc:  # 摄像头不可用 / 视频打不开 / 依赖缺失等
+            LOGGER.exception("识别任务异常")
+            self._ui_queue.put(("error", (str(exc), traceback.format_exc())))
+
+    def _on_pipeline_frame(self, payload: Dict[str, Any]) -> bool:
+        """pipeline 每帧回调（运行在工作线程，只做入队）。"""
+        with self._latest_lock:
+            self._latest_payload = payload
+        screenshot = payload.get("screenshot")
+        for event in payload.get("count_events") or []:
+            self._event_queue.put({
+                "time": payload.get("time_sec", 0.0),
+                "event": "计数",
+                "cls": CLASS_NAME_CN.get(event.cls_name, event.cls_name),
+                "count": event.class_total,
+                "shot": screenshot or "",
+                "tag": "",
+            })
+        for alert in payload.get("alert_events") or []:
+            self._event_queue.put({
+                "time": payload.get("time_sec", 0.0),
+                "event": "告警",
+                "cls": ALERT_LABEL.get(alert.alert_type, alert.alert_type),
+                "count": alert.value,
+                "shot": screenshot or "",
+                "tag": "alert",
+            })
+        if self._auto_frames and int(payload.get("frame_index", 0)) >= self._auto_frames:
+            self._stop_event.set()
+        return not self._stop_event.is_set()
+
+    def _on_pause(self) -> None:
+        if self._worker is None or not self._worker.is_alive():
+            return
+        if self._pause_event.is_set():
+            self._pause_event.clear()
+            self.btn_pause.configure(text="暂停")
+            self.var_run_state.set("识别中")
+            self.var_status.set("已继续识别。")
+        else:
+            self._pause_event.set()
+            self.btn_pause.configure(text="继续")
+            self.var_run_state.set("已暂停")
+            self.var_status.set("已暂停，点「继续」恢复。")
+
+    def _on_stop(self) -> None:
+        if self._worker is None or not self._worker.is_alive():
+            return
+        self._stop_event.set()
+        self._pause_event.clear()
+        self.btn_stop.configure(state="disabled")
+        self.btn_pause.configure(state="disabled")
+        self.var_run_state.set("正在停止…")
+        self.var_status.set("正在停止并保存已产生的结果…")
+
+    def _open_output_dir(self) -> None:
+        target = self._run_dir or self._output_dir
+        if not Path(target).exists():
+            messagebox.showinfo("目录不存在", f"目录尚未创建：\n{target}\n\n完成一次识别后可在此打开结果。")
+            return
+        try:
+            os.startfile(target)  # type: ignore[attr-defined]
+        except Exception as exc:
+            messagebox.showerror("打开失败", f"无法打开目录：\n{target}\n\n{exc}")
+
+    # ------------------------------------------------------------------ #
+    # 界面刷新（主线程）
+    # ------------------------------------------------------------------ #
+    def _tick(self) -> None:
+        try:
+            self._refresh_frame()
+            self._refresh_events()
+            self._refresh_messages()
+        except Exception:
+            LOGGER.warning("界面刷新异常", exc_info=True)
+        finally:
+            self.after(60, self._tick)
+
+    def _refresh_frame(self) -> None:
+        with self._latest_lock:
+            payload = self._latest_payload
+            self._latest_payload = None
+        if payload is None:
+            return
+        original = payload.get("original")
+        annotated = payload.get("annotated")
+        if original is not None:
+            self.panel_source.set_frame(original)
+        if annotated is not None:
+            self.panel_result.set_frame(annotated)
+
+        current = payload.get("current") or {}
+        person_now = int(current.get("person", 0))
+        vehicle_now = int(sum(value for key, value in current.items() if key != "person"))
+        self.var_person_now.set(str(person_now))
+        self.var_vehicle_now.set(str(vehicle_now))
+        self.var_total_count.set(str(int(payload.get("total_count", 0))))
+        self.var_fps.set(f"{float(payload.get('fps', 0.0)):.1f}")
+        elapsed = float(payload.get("elapsed", 0.0))
+        self.var_elapsed.set(format_seconds(elapsed))
+        self.var_run_state.set("已暂停" if self._pause_event.is_set() else "识别中")
+
+        frame_index = int(payload.get("frame_index", 0))
+        if self._total_frames > 0:
+            percent = min(frame_index / self._total_frames * 100.0, 100.0)
+            self.progress["value"] = percent
+            self.var_progress.set(f"进度 {percent:.0f}%  ({frame_index}/{self._total_frames})")
+        else:
+            self.var_progress.set(f"已处理 {frame_index} 帧")
+
+    def _refresh_events(self) -> None:
+        dirty = False
+        while True:
+            try:
+                item = self._event_queue.get_nowait()
+            except queue.Empty:
+                break
+            values = (format_seconds(float(item.get("time", 0.0))), item.get("event", ""),
+                      item.get("cls", ""), item.get("count", 0), item.get("shot") or "-")
+            tag = item.get("tag") or ""
+            self.table.insert("", "end", values=values, tags=(tag,) if tag else ())
+            dirty = True
+        if not dirty:
+            return
+        children = self.table.get_children()
+        if len(children) > 2000:
+            for item_id in children[:len(children) - 2000]:
+                self.table.delete(item_id)
+            children = self.table.get_children()
+        if children:
+            self.table.see(children[-1])
+
+    def _refresh_messages(self) -> None:
+        while True:
+            try:
+                kind, data = self._ui_queue.get_nowait()
+            except queue.Empty:
+                return
+            if kind == "done":
+                self._on_task_done(data)
+            elif kind == "error":
+                self._on_task_error(data)
+
+    def _reset_buttons(self) -> None:
+        self.btn_start.configure(state="normal")
+        self.btn_pause.configure(state="disabled", text="暂停")
+        self.btn_stop.configure(state="disabled")
+
+    def _on_task_done(self, summary: Dict[str, Any]) -> None:
+        self._reset_buttons()
+        runtime = summary.get("runtime") or {}
+        counter = summary.get("counter") or {}
+        outputs = summary.get("outputs") or {}
+        self._run_dir = outputs.get("run_dir")
+        frames = int(runtime.get("frames_processed", 0))
+        elapsed = float(runtime.get("elapsed_sec", 0.0))
+        total = int(counter.get("total_count", 0))
+        stop_reason = runtime.get("stop_reason", "-")
+        self.var_run_state.set("已完成")
+        self.progress["value"] = 100 if frames else 0
+        self.var_progress.set(f"已处理 {frames} 帧")
+        message = (f"识别完成：处理 {frames} 帧，累计 {total} 个目标，"
+                   f"耗时 {elapsed:.1f} 秒（{runtime.get('avg_fps', 0)} FPS），结束原因：{stop_reason}。")
+        self.var_status.set(message + (f"  结果目录：{self._run_dir}" if self._run_dir else ""))
+        LOGGER.info(message)
+        if not self._silent:
+            detail = message
+            if outputs.get("run_dir"):
+                detail += f"\n\n结果目录：{outputs.get('run_dir')}\n事件明细：{outputs.get('events_csv')}"
+            messagebox.showinfo("识别完成", detail)
+        self._schedule_self_test_close()
+
+    def _on_task_error(self, data: Tuple[str, str]) -> None:
+        self._reset_buttons()
+        message, trace = data
+        self.var_run_state.set("运行失败")
+        self.var_status.set(f"运行失败：{message}")
+        LOGGER.error("任务失败: %s\n%s", message, trace)
+        if not self._silent:
+            messagebox.showerror(
+                "运行失败",
+                f"{message}\n\n常见原因：\n"
+                f"• 摄像头不存在或被其它程序占用（可改用视频文件）\n"
+                f"• 视频路径失效或格式不受支持\n"
+                f"• 模型权重缺失或显存不足\n\n"
+                f"详细日志：{LOG_DIR / 'gui.log'}",
+            )
+        self._exit_code = 1
+        self._schedule_self_test_close()
+
+    def _on_table_double_click(self, _event: Any = None) -> None:
+        selection = self.table.selection()
+        if not selection:
+            return
+        values = self.table.item(selection[0], "values")
+        if not values or len(values) < 5:
+            return
+        shot = values[4]
+        if not shot or shot == "-":
+            self.var_status.set("该条记录没有对应截图（可能受截图数量上限或间隔限制）。")
+            return
+        path = Path(shot)
+        if not path.exists():
+            self.var_status.set(f"截图文件不存在：{shot}")
+            return
+        try:
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        except Exception as exc:
+            messagebox.showerror("打开失败", f"无法打开截图：\n{path}\n\n{exc}")
+
+    # ------------------------------------------------------------------ #
+    # 自检 / 关闭
+    # ------------------------------------------------------------------ #
+    def _self_test_bootstrap(self) -> None:
+        """自检模式：可自动装载输入源并开始运行。"""
+        if self._auto_camera:
+            self._set_source("camera", "0")
+            self.var_status.set("[自检] 已选择摄像头 0，验证摄像头不可用时的界面提示")
+            self._on_start()
+            return
+        if self._auto_source:
+            path = Path(self._auto_source)
+            if path.is_file():
+                self._set_source("video", str(path))
+                self.var_status.set(f"[自检] 已装载视频：{path}")
+                self._on_start()
+            else:
+                self.var_status.set(f"[自检] 输入源不存在：{path}")
+
+    def _finish_self_test(self) -> None:
+        self._stop_event.set()
+        self._pause_event.clear()
+        LOGGER.info("自检计时结束，窗口自动关闭（退出码 %d）", self._exit_code)
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass  # 窗口已被其它路径关闭
+
+    def _schedule_self_test_close(self) -> None:
+        """自检模式下任务结束后自动关窗，便于无人值守验证退出码。"""
+        if self._pending_self_test > 0:
+            self.after(1200, self._finish_self_test)
+
+    def _on_close(self) -> None:
+        if self._worker is not None and self._worker.is_alive():
+            if not messagebox.askyesno("确认退出", "识别任务仍在运行，退出会中断并保存已有结果。确定退出吗？"):
+                return
+            self._stop_event.set()
+            self._pause_event.clear()
+            deadline = time.perf_counter() + 4.0
+            while self._worker.is_alive() and time.perf_counter() < deadline:
+                self.update()
+                time.sleep(0.05)
+        self.destroy()
+
+
+# ---------------------------------------------------------------------- #
+# 入口
+# ---------------------------------------------------------------------- #
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="YOLOv8 人流/车流监控统计 —— 图形界面")
+    parser.add_argument("--self-test", type=float, default=0.0,
+                        help="自检模式：建窗后 N 秒自动退出（用于无人值守验证界面能否正常弹出）")
+    parser.add_argument("--auto-source", type=str, default="",
+                        help="自检模式：启动后自动装载该视频并开始识别")
+    parser.add_argument("--auto-frames", type=int, default=0,
+                        help="自检模式：跑到指定帧数后自动停止")
+    parser.add_argument("--auto-camera", action="store_true",
+                        help="自检模式：启动后自动使用摄像头 0，验证摄像头不可用时界面能正常提示")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    setup_logging()
+    LOGGER.info("启动图形界面（self_test=%s, auto_source=%s, auto_frames=%s）",
+                args.self_test, args.auto_source, args.auto_frames)
+    window = MainWindow(
+        self_test_seconds=args.self_test,
+        silent=args.self_test > 0,
+        auto_source=args.auto_source,
+        auto_frames=args.auto_frames,
+        auto_camera=args.auto_camera,
+    )
+    try:
+        window.mainloop()
+    finally:
+        LOGGER.info("界面已关闭")
+    return window._exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,40 @@
+# ============================================================================
+# ByteTrack 参数（面向道路车流统计的定制版）
+#
+# 基线来自 ultralytics 内置 bytetrack.yaml：
+#   tracker_type: bytetrack
+#   track_high_thresh: 0.25
+#   track_low_thresh: 0.1
+#   new_track_thresh: 0.25
+#   track_buffer: 30
+#   match_thresh: 0.8
+#   fuse_score: True
+#
+# 本工程针对「卡车等大车被遮挡后 ByteTrack 换 ID，导致同一辆车被重复计数」的问题，
+# 仅修改两项（其余保持内置默认值，便于对比与回退）：
+#   track_buffer: 30 -> 60   丢失轨迹保留时长翻倍（按 30fps 计，约 1s -> 2s），
+#                            大车被前车短暂遮挡后仍能续接同一 ID，而不是分配新 ID
+#   match_thresh: 0.8 -> 0.85 放宽 IoU 匹配门槛，提高遮挡重现后的续接成功率
+#
+# 回退方式：把 config.yaml 中 tracker.config 改回 "bytetrack.yaml"。
+# 注意：调大这两个值会略微增加「把相邻两辆车误并成一条轨迹」的风险，
+#       因此该配置与 counter_stabilize 的跨 ID 缝合、延迟确认共同使用，
+#       由计数层再做一次物理目标级去重与确认。
+# ============================================================================
+tracker_type: bytetrack
+
+# 高分检测框的关联阈值（第一轮关联）
+track_high_thresh: 0.25
+# 低分检测框的关联阈值（第二轮关联，用于遮挡/模糊目标）
+track_low_thresh: 0.1
+# 新建轨迹所需的最低检测置信度
+new_track_thresh: 0.25
+
+# 轨迹丢失后保留的帧数（30 -> 60）：大车短暂遮挡后仍可续接同一 track_id
+track_buffer: 60
+
+# 关联阶段的 IoU 匹配阈值（0.8 -> 0.85）：放宽以提升遮挡重现后的续接率
+match_thresh: 0.85
+
+# 是否用检测置信度加权 IoU，提升低分框匹配质量
+fuse_score: True
