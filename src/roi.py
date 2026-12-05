@@ -189,6 +189,11 @@ class ROIManager:
         self.draw_enabled = bool(cfg.draw)
         # 裁剪推理开关：True=只在外接矩形内推理；False=整帧推理后按多边形过滤
         self.crop_infer = bool(getattr(cfg, "crop_infer", False))
+        # zones 联动开关与「联动后是否仍绘制旧 ROI 轮廓」
+        self.follow_zones = bool(getattr(cfg, "follow_zones", True))
+        self.draw_with_zones = bool(getattr(cfg, "draw_with_zones", False))
+        # 是否已让统计范围跟随命名区域（zones），联动后 full_frame=False 但不再绘制旧轮廓
+        self.zone_linked = False
         self.regions: List[PolygonROI] = []
         # 是否处于「全画面」退化状态（用户未配置 / 已清除区域）
         self.full_frame = False
@@ -249,6 +254,7 @@ class ROIManager:
         region = PolygonROI(name, points)
         self.regions = [region]
         self.full_frame = False
+        self.zone_linked = False
         self.draw_enabled = True
         LOGGER.info("ROI 已更新：%s（%d 顶点）", name, len(region.raw_points))
 
@@ -256,8 +262,73 @@ class ROIManager:
         """清除自定义区域，恢复整帧识别。"""
         self.regions = [PolygonROI("全画面", FULL_FRAME_POINTS)]
         self.full_frame = True
+        self.zone_linked = False
         self.draw_enabled = False
         LOGGER.info("ROI 已清除，恢复整帧识别")
+
+    # ------------------------------------------------------------------ #
+    # 与「区域管理（zones）」联动
+    # ------------------------------------------------------------------ #
+    def apply_zones(self, zones: Sequence[Any]) -> bool:
+        """让统计范围只跟随「主区域」多边形，附加区域不参与任何指标。
+
+        唯一主区域模型：
+        - 主区域（``primary=True``，类别固定 all）决定计数 / 拥挤度 / 热力图 / 告警；
+        - 附加区域只做各自的进出记录（zone_events / zone_summary）与分文件夹截图，
+          因此修改附加区域坐标不会改变上面四项指标；
+        - 老调用方若一个 primary 都没传，则退回旧行为（启用区域全参与），保证兼容。
+
+        Args:
+            zones: ``ZoneRegion`` 序列（需含 name / points / enabled / primary）。
+
+        Returns:
+            True 表示已成功联动；zones 无有效区域时返回 False（保持原有 ROI 行为）。
+        """
+        candidates: List[Any] = []
+        for zone in zones or []:
+            if not bool(getattr(zone, "enabled", True)):
+                continue
+            points = [[float(p[0]), float(p[1])] for p in (getattr(zone, "points", None) or [])]
+            if len(points) < 3:
+                continue
+            candidates.append((zone, points))
+        if not candidates:
+            return False
+        # 统计范围只认主区域：改附加区域坐标不得影响计数/拥挤度/热力图/告警
+        primary_candidates = [item for item in candidates if bool(getattr(item[0], "primary", False))]
+        selected = primary_candidates[:1] if primary_candidates else candidates
+
+        regions: List[PolygonROI] = []
+        used: set = set()
+        for zone, points in selected:
+            base = str(getattr(zone, "name", "") or f"区域{len(regions) + 1}")
+            name = base
+            seq = 2
+            while name in used:                 # 同名区域自动加后缀，避免区域名重复
+                name = f"{base}-{seq}"
+                seq += 1
+            used.add(name)
+            regions.append(PolygonROI(name, points))
+        if not regions:
+            return False
+
+        if not self.zone_linked:
+            # 备份联动前的旧 ROI，供「仍要绘制旧轮廓」的独立开关使用
+            self._legacy_regions = list(self.regions)
+            self._legacy_full_frame = bool(self.full_frame)
+        self.regions = regions
+        self.full_frame = False
+        self.zone_linked = True
+        # 区域轮廓由 zones 负责绘制，这里默认不再重复画一遍
+        self.draw_enabled = bool(self.draw_with_zones)
+        LOGGER.info(
+            "ROI 统计范围已锁定主区域：%s | 附加区域 %d 个"
+            "（仅进出记录，不参与计数/拥挤度/热力图/告警）| 旧 ROI 轮廓: %s",
+            "、".join(region.name for region in regions),
+            max(len(candidates) - len(selected), 0),
+            "保留绘制" if self.draw_with_zones else "不再单独绘制",
+        )
+        return True
 
     def normalized_points(self, width: int, height: int) -> List[List[float]]:
         """当前首个区域的归一化顶点（保存到 config.yaml 用）。"""
@@ -274,6 +345,24 @@ class ROIManager:
             if region.contains_box(xyxy, width, height):
                 return region.name
         return None
+
+    def region_containing(self, xyxy: Sequence[float], width: int,
+                          height: int) -> Optional[PolygonROI]:
+        """返回包含该检测框底边中点的区域对象（重叠时取面积最大的那个）。
+
+        仅用于「截图按区域名分目录」的场景：同一目标只归到一个区域目录，避免重叠
+        区域把同一张截图塞进多个目录。
+        """
+        best: Optional[PolygonROI] = None
+        best_area = -1.0
+        for region in self.regions:
+            if not region.contains_box(xyxy, width, height):
+                continue
+            area = region.area_pixels(width, height)
+            if area > best_area:
+                best = region
+                best_area = area
+        return best
 
     def filter_detections(self, detections: Sequence[Any], width: int, height: int) -> List[Any]:
         """只保留落在 ROI 内的检测目标（区域外目标不参与计数 / 告警 / 热力图 / 报表）。"""
@@ -304,8 +393,20 @@ class ROIManager:
     # 绘制
     # ------------------------------------------------------------------ #
     def draw(self, frame: np.ndarray) -> np.ndarray:
-        """绘制所有 ROI 区域。"""
+        """绘制 ROI 区域。
+
+        统计范围已跟随命名区域（zones）时，区域轮廓由 zones 自己绘制，这里只在
+        ``roi.draw_with_zones`` 开启时补画联动前的旧 ROI 轮廓（默认不画，保证
+        画面上的多边形数量与区域管理里的区域数量一致）。
+        """
         if not self.draw_enabled:
+            return frame
+        if self.zone_linked:
+            if bool(getattr(self, "_legacy_full_frame", False)):
+                return frame                      # 旧 ROI 是全画面占位，没有可画的轮廓
+            for index, region in enumerate(getattr(self, "_legacy_regions", []) or []):
+                color = REGION_COLORS[index % len(REGION_COLORS)]
+                frame = region.draw(frame, color)
             return frame
         for index, region in enumerate(self.regions):
             color = REGION_COLORS[index % len(REGION_COLORS)]

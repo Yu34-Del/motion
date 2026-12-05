@@ -11,8 +11,11 @@ output/
 logs/
 temp/
 
-# 模型权重
-models/yolov8n.pt
+# 数据集（体积过大，不入库）
+datasets/
+
+# 模型权重（一律不入库）
+*.pt
 
 # 示例视频
 samples/*.mp4

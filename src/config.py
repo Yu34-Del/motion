@@ -18,7 +18,7 @@ import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
@@ -53,6 +53,23 @@ CLASS_NAME_CN: Dict[str, str] = {
 # 行人类别 ID 与车辆类别 ID 集合
 PERSON_CLASS_IDS = {0}
 VEHICLE_CLASS_IDS = {1, 2, 3, 5, 7}
+
+# 多区域进出记录：命名区域数量上限
+ZONE_MAX_COUNT = 8
+
+# 区域类别分组：行人组（含非机动车）/ 机动车组 / 全部
+ZONE_CATEGORY_CLASSES: Dict[str, List[str]] = {
+    "person": ["person", "bicycle", "motorcycle"],
+    "vehicle": ["car", "bus", "truck"],
+    "all": ["person", "bicycle", "motorcycle", "car", "bus", "truck"],
+}
+
+# 区域类别分组的界面名称
+ZONE_CATEGORY_CN: Dict[str, str] = {
+    "person": "行人组",
+    "vehicle": "机动车组",
+    "all": "全部",
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -106,6 +123,42 @@ class ROIConfig:
     # 推理模式：False=整帧推理后按多边形过滤（默认）；True=按多边形外接矩形裁剪推理
     crop_infer: bool = False
     regions: List[ROIRegionConfig] = field(default_factory=list)
+    # zones 联动开关：zones 启用且有区域时，统计范围自动跟随「区域管理」里的区域（并集），
+    # 避免旧 ROI 与区域两套范围叠加（画面多出框、区域外目标不计）。
+    # False 时保持旧行为：ROI 与 zones 各自独立。
+    follow_zones: bool = True
+    # zones 生效（统计范围已跟随区域）时，是否仍然单独绘制旧 ROI 轮廓。
+    # 默认 False：画面只显示区域管理里配置的区域，框数与区域数一致。
+    draw_with_zones: bool = False
+
+
+@dataclass
+class ZoneRegionConfig:
+    """单个命名区域配置：多边形 + 独立颜色 + 独立类别筛选。"""
+
+    name: str = "区域"
+    points: List[List[float]] = field(default_factory=list)
+    # 关注类别分组：person=行人组(person/bicycle/motorcycle) / vehicle=机动车组(car/bus/truck) / all=全部
+    category: str = "all"
+    # 区域描边与填充色（HEX，如 #22c55e）
+    color: str = "#22c55e"
+    enabled: bool = True
+    # 主区域标记：全系统有且仅有一个。主区域承担计数、拥挤度、热力图与告警，
+    # 类别固定为 all；其余区域只做各自的进出记录与分文件夹截图。
+    primary: bool = False
+
+
+@dataclass
+class ZonesConfig:
+    """多区域进出记录配置（最多 8 个区域，允许相互重叠）。"""
+
+    enabled: bool = True                       # 关闭后不记录任何区域进出事件
+    draw: bool = True                          # 是否在画面上绘制区域
+    draw_labels: bool = True                   # 是否绘制区域名称标签
+    fill_alpha: float = 0.18                   # 半透明填充透明度
+    exit_grace_frames: int = 5                 # 目标连续缺失多少帧判定为离开
+    dwell_rank_limit: int = 10                 # 停留时长排序取前 N 条
+    items: List[ZoneRegionConfig] = field(default_factory=list)
 
 
 @dataclass
@@ -128,9 +181,7 @@ class OutputConfig:
     save_csv: bool = True             # 导出事件级 CSV
     save_json: bool = True            # 导出汇总 JSON
     save_frame_stats: bool = True     # 导出逐帧统计 CSV
-    save_screenshots: bool = True     # 保存计数 / 告警关键帧截图
-    screenshot_limit: int = 0         # 截图最大保存数量：0 或负数 = 不限制
-    screenshot_interval: int = 1      # 两次截图之间的最小帧间隔：0 或 1 = 不限制
+    save_screenshots: bool = True     # 保存计数 / 告警关键帧截图（不限张数）
     save_video: bool = False          # 是否保存带标注的视频
     video_name: str = "result.mp4"    # 标注视频文件名
     video_fps: float = 0.0            # 0 表示沿用源视频帧率
@@ -238,12 +289,15 @@ class AppConfig:
     model: ModelConfig = field(default_factory=ModelConfig)
     tracker: TrackerConfig = field(default_factory=TrackerConfig)
     roi: ROIConfig = field(default_factory=ROIConfig)
+    zones: ZonesConfig = field(default_factory=ZonesConfig)
     alert: AlertConfig = field(default_factory=AlertConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
     heatmap: HeatmapConfig = field(default_factory=HeatmapConfig)
     report: ReportConfig = field(default_factory=ReportConfig)
     traffic_state: TrafficStateConfig = field(default_factory=TrafficStateConfig)
     counter_stabilize: CounterStabilizeConfig = field(default_factory=CounterStabilizeConfig)
+    # 旧 roi.regions 是否被自动迁移成主区域（True 时 GUI 会把迁移结果写回 config.yaml 并补注释）
+    primary_migrated: bool = False
 
 
 # --------------------------------------------------------------------------- #
@@ -301,6 +355,119 @@ def _parse_roi_regions(raw_regions: Any) -> List[ROIRegionConfig]:
     return regions
 
 
+def _enforce_primary_items(items: Sequence[ZoneRegionConfig],
+                           promote_first: bool = False) -> List[ZoneRegionConfig]:
+    """保证「最多一个主区域」，并把主区域类别固定为 all。
+
+    - 多个 primary 时只保留最靠前的一个，其余降级为附加区域；
+    - ``promote_first=True`` 且一个 primary 都没有时，把第一个区域提升为主区域；
+    - 主区域承担计数/拥挤度/热力图/告警，类别必须是 all，其余区域类别保持不变。
+    """
+    result = list(items)
+    primary_index: Optional[int] = None
+    for index, item in enumerate(result):
+        if not bool(getattr(item, "primary", False)):
+            continue
+        if primary_index is None:
+            primary_index = index
+        else:
+            item.primary = False
+    if primary_index is None and promote_first and result:
+        primary_index = 0
+    for index, item in enumerate(result):
+        if index == primary_index:
+            item.primary = True
+            item.category = "all"
+        else:
+            item.primary = False
+    return result
+
+
+def primary_zone_item(items: Sequence[ZoneRegionConfig]) -> Optional[ZoneRegionConfig]:
+    """返回主区域配置（primary=True 的第一条），无主区域时返回 None。"""
+    for item in items or []:
+        if bool(getattr(item, "primary", False)):
+            return item
+    return None
+
+
+def _parse_zones(raw_zones: Any) -> List[ZoneRegionConfig]:
+    """解析多区域配置，兼容多种写法。
+
+    * 旧写法 1：``zones: {items: [...]}``（本工程约定的字段名）；
+    * 旧写法 2：``zones: {regions: [...]}``（与 roi 段同名，方便迁移）；
+    * 简化写法：``zones: [...]`` 直接给区域列表。
+
+    每个区域既可以是 dict（name/points/category/color/enabled/primary），也可以是纯点列表。
+    """
+    items: Any = raw_zones
+    if isinstance(raw_zones, dict):
+        items = raw_zones.get("items")
+        if items is None:
+            items = raw_zones.get("regions")
+    zones: List[ZoneRegionConfig] = []
+    if not items:
+        return zones
+    for index, item in enumerate(items, start=1):
+        if isinstance(item, dict):
+            raw_points = item.get("points") or []
+            zones.append(
+                ZoneRegionConfig(
+                    name=str(item.get("name") or f"区域{index}"),
+                    points=[[float(p[0]), float(p[1])] for p in raw_points],
+                    category=str(item.get("category") or item.get("classes_group") or "all"),
+                    color=str(item.get("color") or "#22c55e"),
+                    enabled=bool(item.get("enabled", True)),
+                    primary=bool(item.get("primary", False)),
+                )
+            )
+        elif isinstance(item, (list, tuple)):
+            zones.append(
+                ZoneRegionConfig(
+                    name=f"区域{index}",
+                    points=[[float(p[0]), float(p[1])] for p in item],
+                )
+            )
+    return _enforce_primary_items(zones)
+
+
+def _resolve_primary(roi: ROIConfig, zones: ZonesConfig) -> Tuple[List[ZoneRegionConfig], bool]:
+    """确定全系统唯一的「主区域」，必要时把旧 ``roi.regions`` 迁移过来。
+
+    唯一主区域模型：
+    * 主区域（primary=True，类别固定 all）承担计数、拥挤度、热力图与告警；
+    * 其余区域是附加区域，只做各自的进出记录（zone_events / zone_summary）与分文件夹截图。
+
+    返回 ``(items, migrated)``；``migrated=True`` 表示配置需要写回 config.yaml：
+    既包括「旧 ROI 被迁移成主区域」，也包括「已有区域但没有 primary 标记，
+    由第一个区域补位为主区域」，GUI 负责写回并补充注释。
+    """
+    items = _enforce_primary_items(zones.items)
+    if primary_zone_item(items):
+        zones.items = items
+        return items, False
+    if items:
+        # 已有区域但都没标记主区域：由第一个区域补位承担主区域职责，并写回标记
+        zones.items = _enforce_primary_items(items, promote_first=True)
+        return zones.items, True
+    # zones 里没有任何区域：把旧 roi.regions 的首个有效区域迁移为唯一主区域
+    legacy = [region for region in (roi.regions or []) if len(region.points) >= 3]
+    if not legacy:
+        zones.items = items
+        return items, False
+    source = legacy[0]
+    migrated_primary = ZoneRegionConfig(
+        name=str(source.name or "主区域"),
+        points=[[float(p[0]), float(p[1])] for p in source.points],
+        category="all",
+        enabled=True,
+        primary=True,
+    )
+    zones.items = [migrated_primary]
+    zones.enabled = True
+    return zones.items, True
+
+
 def load_config(config_path: Optional[str] = None,
                  overrides: Optional[Dict[str, Any]] = None) -> AppConfig:
     """加载配置文件并应用覆盖项。
@@ -341,6 +508,7 @@ def load_config(config_path: Optional[str] = None,
         model=_build(ModelConfig, raw.get("model")),
         tracker=_build(TrackerConfig, raw.get("tracker")),
         roi=_build(ROIConfig, raw.get("roi")),
+        zones=_build(ZonesConfig, raw.get("zones")),
         alert=_build(AlertConfig, raw.get("alert")),
         output=_build(OutputConfig, raw.get("output")),
         heatmap=_build(HeatmapConfig, raw.get("heatmap")),
@@ -351,6 +519,13 @@ def load_config(config_path: Optional[str] = None,
 
     # ROI 区域单独解析，兼容多种书写格式
     cfg.roi.regions = _parse_roi_regions(raw.get("roi", {}).get("regions") if isinstance(raw.get("roi"), dict) else [])
+
+    # 多区域进出记录：区域列表单独解析，兼容 items / regions / 纯列表三种写法
+    cfg.zones.items = _parse_zones(raw.get("zones"))
+
+    # 「唯一主区域」收敛：多个 primary 只留最靠前的一个并强制类别 all；
+    # 若 zones 无区域则把旧 roi.regions 迁移为唯一主区域（roi 段此后仅兼容兜底）。
+    cfg.zones.items, cfg.primary_migrated = _resolve_primary(cfg.roi, cfg.zones)
 
     validate_config(cfg)
     return cfg
@@ -378,19 +553,29 @@ def validate_config(cfg: AppConfig) -> None:
     if cfg.alert.cooldown_frames < 0:
         raise ValueError("alert.cooldown_frames 不能为负数")
 
-    if cfg.output.screenshot_limit < 0:
-        # 负数按"不限制"处理，只提示不报错，避免老配置被拦下
-        LOGGER.warning("output.screenshot_limit=%s 为负数，等同 0（不限制张数）",
-                       cfg.output.screenshot_limit)
-        cfg.output.screenshot_limit = 0
-    if cfg.output.screenshot_interval < 0:
-        LOGGER.warning("output.screenshot_interval=%s 为负数，等同 1（不限制帧间隔）",
-                       cfg.output.screenshot_interval)
-        cfg.output.screenshot_interval = 1
-
     for region in cfg.roi.regions:
         if len(region.points) < 3:
             raise ValueError(f"ROI 区域 {region.name} 至少需要 3 个顶点，当前 {len(region.points)} 个")
+
+    # 多区域配置校验
+    # 主区域唯一性兜底：有区域但都没标记主区域时由第一个承担，主区域类别强制 all
+    cfg.zones.items = _enforce_primary_items(cfg.zones.items, promote_first=bool(cfg.zones.items))
+    primaries = [zone for zone in cfg.zones.items if zone.primary]
+    if len(primaries) > 1:
+        raise ValueError(f"全系统只允许一个主区域，当前有 {len(primaries)} 个")
+    if primaries and str(primaries[0].category) != "all":
+        raise ValueError(f"主区域 {primaries[0].name} 的类别必须是 all，当前为 {primaries[0].category}")
+    if len(cfg.zones.items) > ZONE_MAX_COUNT:
+        raise ValueError(f"区域数量最多 {ZONE_MAX_COUNT} 个，当前 {len(cfg.zones.items)} 个")
+    for zone in cfg.zones.items:
+        if not zone.enabled:
+            continue
+        if len(zone.points) < 3:
+            raise ValueError(f"区域 {zone.name} 至少需要 3 个顶点，当前 {len(zone.points)} 个")
+        if str(zone.category) not in ("person", "vehicle", "all"):
+            raise ValueError(f"区域 {zone.name} 的类别分组仅支持 person/vehicle/all，当前为 {zone.category}")
+    if int(cfg.zones.exit_grace_frames) < 1:
+        raise ValueError(f"zones.exit_grace_frames 必须大于等于 1，当前为 {cfg.zones.exit_grace_frames}")
 
     # 热力图配置校验
     if not isinstance(cfg.heatmap.grid_rows, int) or cfg.heatmap.grid_rows <= 0:
@@ -543,11 +728,21 @@ def describe_config(cfg: AppConfig) -> str:
     else:
         stabilize_desc = "关闭（回退到改造前计数行为）"
 
+    zones_desc = "关闭（不做区域进出记录）"
+    zone_items = [item for item in cfg.zones.items if item.enabled]
+    if cfg.zones.enabled and zone_items:
+        zones_desc = "；".join(
+            f"{'★主区域 ' if item.primary else ''}{item.name}"
+            f"[{ZONE_CATEGORY_CN.get(str(item.category), item.category)}/{len(item.points)}点]"
+            for item in zone_items
+        )
+
     return (
         f"输入源={cfg.source} | 模型={cfg.model.weights} | imgsz={cfg.model.imgsz} | "
         f"conf={cfg.model.conf} | iou={cfg.model.iou} | 设备={cfg.model.device or 'auto'}\n"
         f"类别={active_class_names(cfg)}\n"
         f"ROI={roi_desc} | 跟踪器={cfg.tracker.config}\n"
+        f"多区域进出={zones_desc}\n"
         f"告警={alert_desc} | 输出目录={cfg.output.dir}\n"
         f"热力图={heatmap_desc} | 时段报表={report_desc}\n"
         f"拥挤度={state_desc}\n"

@@ -15,6 +15,7 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
@@ -27,6 +28,11 @@ from .config import OutputConfig, resolve_path
 from .counter import CountEvent
 
 LOGGER = logging.getLogger("traffic.exporter")
+
+# 通用截图（不属于任何区域）的默认子目录名
+DEFAULT_SCREENSHOT_SUBDIR = "default"
+# 区域类别 → 截图子目录后缀（区域限定单一类别时才追加）
+CATEGORY_DIR_LABELS = {"person": "行人", "vehicle": "车辆"}
 
 # 事件 CSV 的表头
 EVENT_FIELDS = [
@@ -41,6 +47,18 @@ EVENT_FIELDS = [
 # 逐帧统计 CSV 的表头（类别列在其中动态追加）
 FRAME_FIELDS_BASE = ["frame_index", "time_sec", "total_cumulative", "total_current", "alert_active"]
 FRAME_FIELDS_CLASS = ["cumulative", "current"]
+
+# 多区域进出明细 CSV 的表头（进出一一对应：enter_* / exit_* / dwell_sec）
+ZONE_EVENT_FIELDS = [
+    "zone", "class", "track_id", "global_id",
+    "enter_frame", "enter_time", "exit_frame", "exit_time", "dwell_sec", "snapshot",
+]
+
+# 多区域汇总 CSV 的表头（每区域 × 类别一行）
+ZONE_SUMMARY_FIELDS = [
+    "zone", "class", "enter_count", "avg_dwell_sec", "peak_concurrent",
+    "flow_per_min", "window_sec",
+]
 
 
 class ResultExporter:
@@ -62,6 +80,9 @@ class ResultExporter:
         self.frame_stats_csv: Optional[Path] = None
         self.summary_json: Optional[Path] = None
         self.video_path: Optional[Path] = None
+        # 多区域进出记录产物
+        self.zone_events_csv: Optional[Path] = None
+        self.zone_summary_csv: Optional[Path] = None
 
         # 已写出的 summary.json 内容，供后续补充产物路径时重写
         self._summary_payload: Optional[Dict[str, object]] = None
@@ -73,8 +94,35 @@ class ResultExporter:
         self._video_writer: Optional[cv2.VideoWriter] = None
 
         self.screenshot_count = 0
-        self._last_screenshot_frame = -10 ** 9
         self.saved_screenshots: List[str] = []
+        # 已产生截图的分区目录名（区域名 / 默认目录），供汇总与导出使用
+        self.screenshot_subdirs: "set[str]" = set()
+
+    # ------------------------------------------------------------------ #
+    # 截图目录
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def zone_dirname(zone_name: str, category: Optional[str] = None) -> str:
+        """区域截图子目录名：``区域名`` 或 ``区域名-类别``。
+
+        类别仅在区域限定了单一类别分组时追加，便于按「区域 + 类别」浏览。
+        """
+        name = str(zone_name or "").strip() or "未命名区域"
+        label = ""
+        if category:
+            label = CATEGORY_DIR_LABELS.get(str(category), str(category))
+        return f"{name}-{label}" if label else name
+
+    @staticmethod
+    def _safe_dirname(name: str) -> str:
+        """把区域名转成合法的 Windows 目录名。"""
+        text = str(name or "").strip() or DEFAULT_SCREENSHOT_SUBDIR
+        for bad in '<>:"/\\|?*':
+            text = text.replace(bad, "_")
+        text = text.strip(" .") or DEFAULT_SCREENSHOT_SUBDIR
+        if text in {".", ".."}:
+            text = DEFAULT_SCREENSHOT_SUBDIR
+        return text[:80]
 
     # ------------------------------------------------------------------ #
     # 生命周期
@@ -137,40 +185,54 @@ class ResultExporter:
     # ------------------------------------------------------------------ #
     # 截图与视频
     # ------------------------------------------------------------------ #
-    def save_screenshot(self, frame: np.ndarray, frame_index: int, tag: str) -> Optional[str]:
+    def save_screenshot(self, frame: np.ndarray, frame_index: int, tag: str,
+                        subdir: Optional[str] = None) -> Optional[str]:
         """保存关键帧截图。
 
-        数量上限 ``screenshot_limit``：0 或负数表示**不限制**（此前用
-        ``max(limit, 0)`` 会把 0 误判成"一张都不存"）；
-        最小帧间隔 ``screenshot_interval``：0 或 1 表示**不限制**（同帧可连续保存多张，
-        保证一帧里多个计数事件各自都有截图），大于 1 时按帧号做间隔抽稀。
+        只要开启 ``save_screenshots``，每个计数 / 告警事件都会保存截图：
+        不限制张数、不做帧间隔抽稀，同帧多个目标各自存一张。
+
+        Args:
+            subdir: 子目录名，用于「按区域分文件夹」保存，例如 ``区域A-行人``。
+                为空表示通用截图，落到默认目录（``screenshots/default/``）。
+
+        Returns:
+            截图真实绝对路径（含子目录），供 GUI 双击打开与 CSV 记录使用。
         """
         if not self.cfg.save_screenshots:
             return None
-        limit = int(self.cfg.screenshot_limit)
-        if limit > 0 and self.screenshot_count >= limit:
-            return None
-        interval = int(self.cfg.screenshot_interval)
-        if interval > 1 and frame_index - self._last_screenshot_frame < interval:
-            return None
 
-        self.screenshot_dir.mkdir(parents=True, exist_ok=True)
+        target_dir = self.screenshot_dir
+        if subdir:
+            target_dir = self.screenshot_dir / self._safe_dirname(subdir)
+        else:
+            target_dir = self.screenshot_dir / DEFAULT_SCREENSHOT_SUBDIR
+        target_dir.mkdir(parents=True, exist_ok=True)
+
         safe_tag = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in tag)
-        path = self.screenshot_dir / f"frame_{frame_index:06d}_{safe_tag}.jpg"
+        path = target_dir / f"frame_{frame_index:06d}_{safe_tag}.jpg"
         # 同帧多目标同类别时文件名会撞车，追加序号避免互相覆盖
         if path.exists():
             seq = 2
             while True:
-                candidate = self.screenshot_dir / f"frame_{frame_index:06d}_{safe_tag}_{seq}.jpg"
+                candidate = target_dir / f"frame_{frame_index:06d}_{safe_tag}_{seq}.jpg"
                 if not candidate.exists():
                     path = candidate
                     break
                 seq += 1
         cv2.imwrite(str(path), frame)
+        # cv2.imwrite 在 Windows 下无法写入含中文的路径（区域目录名多为中文），
+        # 会静默返回 False 且不生成文件；改用 imencode + 二进制写入兜底。
+        if not path.exists():
+            ok, buffer = cv2.imencode(".jpg", frame)
+            if ok:
+                path.write_bytes(buffer.tobytes())
+            else:
+                LOGGER.warning("截图写入失败: %s", path)
 
-        self._last_screenshot_frame = frame_index
         self.screenshot_count += 1
         self.saved_screenshots.append(str(path))
+        self.screenshot_subdirs.add(target_dir.name)
         return str(path)
 
     def write_video(self, frame: np.ndarray, fps: float) -> None:
@@ -187,10 +249,69 @@ class ResultExporter:
         self._video_writer.write(frame)
 
     # ------------------------------------------------------------------ #
+    # 多区域进出记录
+    # ------------------------------------------------------------------ #
+    def write_zone_events(self, rows: Sequence[Dict[str, object]]) -> Optional[str]:
+        """写出 zone_events.csv（进出成对明细），返回文件路径。"""
+        if not self.cfg.save_csv:
+            return None
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.zone_events_csv = self.run_dir / "zone_events.csv"
+        with open(self.zone_events_csv, "w", newline="", encoding="utf-8-sig") as fp:
+            writer = csv.DictWriter(fp, fieldnames=ZONE_EVENT_FIELDS, extrasaction="ignore")
+            writer.writeheader()
+            for row in rows or []:
+                writer.writerow(row)
+        LOGGER.info("区域进出明细已写出: %s（%d 条）", self.zone_events_csv, len(rows or []))
+        return str(self.zone_events_csv)
+
+    def write_zone_summary(self,
+                           by_zone_class: Sequence[Dict[str, object]],
+                           by_zone: Optional[Sequence[Dict[str, object]]] = None) -> Optional[str]:
+        """写出 zone_summary.csv（每区域 × 类别汇总），返回文件路径。
+
+        ``by_zone`` 为区域级合计行（class 列写 ``ALL``），追加在明细行之后，
+        便于在 Excel 里直接看到每个区域的整体指标。
+        """
+        if not self.cfg.save_csv:
+            return None
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.zone_summary_csv = self.run_dir / "zone_summary.csv"
+        with open(self.zone_summary_csv, "w", newline="", encoding="utf-8-sig") as fp:
+            writer = csv.DictWriter(fp, fieldnames=ZONE_SUMMARY_FIELDS, extrasaction="ignore")
+            writer.writeheader()
+            for row in by_zone_class or []:
+                writer.writerow(row)
+            for row in by_zone or []:
+                writer.writerow({
+                    "zone": row.get("zone"),
+                    "class": "ALL",
+                    "enter_count": row.get("enter_total"),
+                    "avg_dwell_sec": row.get("avg_dwell_sec"),
+                    "peak_concurrent": row.get("peak_concurrent"),
+                    "flow_per_min": row.get("flow_per_min"),
+                    "window_sec": row.get("window_sec"),
+                })
+        LOGGER.info("区域汇总已写出: %s", self.zone_summary_csv)
+        return str(self.zone_summary_csv)
+
+    # ------------------------------------------------------------------ #
     # 收尾
     # ------------------------------------------------------------------ #
     def finalize(self, summary: Dict[str, object]) -> Dict[str, object]:
         """关闭文件、写出汇总 JSON，返回各类产物的路径清单。"""
+        # 多区域进出记录：先落盘明细与汇总 CSV，再把路径写回 summary
+        zones_summary = summary.get("zones") if isinstance(summary, dict) else None
+        if isinstance(zones_summary, dict) and zones_summary.get("enabled"):
+            zone_events_path = self.write_zone_events(list(zones_summary.get("events") or []))
+            zone_summary_path = self.write_zone_summary(
+                list(zones_summary.get("by_zone_class") or []),
+                list(zones_summary.get("by_zone") or []),
+            )
+            files = zones_summary.setdefault("files", {})
+            files["zone_events_csv"] = zone_events_path
+            files["zone_summary_csv"] = zone_summary_path
+
         if self._event_file is not None:
             self._event_file.close()
             self._event_file = None
@@ -207,6 +328,9 @@ class ResultExporter:
         payload.setdefault("source", self.source_name)
         payload["run_dir"] = str(self.run_dir)
         payload["screenshots"] = self.saved_screenshots
+        # 截图按区域分目录：同步目录清单，便于核对「每个区域一个文件夹」
+        payload["screenshot_root"] = str(self.screenshot_dir)
+        payload["screenshot_dirs"] = sorted(self.screenshot_subdirs)
         payload["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         self._summary_payload = payload
@@ -222,7 +346,46 @@ class ResultExporter:
             "summary_json": str(self.summary_json) if self.summary_json else None,
             "video": str(self.video_path) if self.video_path else None,
             "screenshots": list(self.saved_screenshots),
+            "screenshot_root": str(self.screenshot_dir),
+            "screenshot_dirs": sorted(self.screenshot_subdirs),
+            "zone_events_csv": str(self.zone_events_csv) if self.zone_events_csv else None,
+            "zone_summary_csv": str(self.zone_summary_csv) if self.zone_summary_csv else None,
         }
+
+    # ------------------------------------------------------------------ #
+    # 打包导出
+    # ------------------------------------------------------------------ #
+    def export_zip(self, zip_path: Optional[str] = None) -> Optional[str]:
+        """把本次运行目录整体打包为 zip，内部保留截图的区域子目录结构。
+
+        zip 内路径形如 ``run_20260101_120000/screenshots/区域A-行人/xxx.jpg``，
+        解压后即恢复「每个区域一个文件夹」的结构。
+
+        Args:
+            zip_path: 目标 zip 路径；为空时在 run 目录同级生成 ``run_*.zip``；
+                传入目录时在该目录下按 run 目录名生成。
+
+        Returns:
+            zip 文件绝对路径。
+        """
+        if not self.run_dir.exists():
+            LOGGER.warning("运行目录不存在，跳过打包: %s", self.run_dir)
+            return None
+        target = Path(zip_path).expanduser() if zip_path else self.run_dir.parent / f"{self.run_dir.name}.zip"
+        if zip_path and target.is_dir():
+            target = target / f"{self.run_dir.name}.zip"
+        if target.suffix.lower() != ".zip":
+            target = target.with_suffix(".zip")
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for file_path in sorted(self.run_dir.rglob("*")):
+                if not file_path.is_file():
+                    continue
+                arcname = Path(self.run_dir.name) / file_path.relative_to(self.run_dir)
+                zf.write(file_path, arcname.as_posix())
+        LOGGER.info("结果已打包: %s", target)
+        return str(target)
 
     def update_summary(self, extra: Dict[str, object]) -> None:
         """把后确定的字段（如产物路径清单）并入已写出的 summary.json。"""
